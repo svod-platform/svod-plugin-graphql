@@ -32,7 +32,7 @@ async fn http_requires_authentication_and_caps_the_json_body()
 #[tokio::test]
 async fn empty_composition_has_a_lossless_revision_and_no_connections()
 -> Result<(), Box<dyn std::error::Error>> {
-    let schema = compose(u64::MAX, [])?;
+    let schema = compose(u64::MAX, vec![])?;
     let response = schema
         .execute("{ revision __schema { queryType { fields { name } } } }")
         .await;
@@ -58,7 +58,7 @@ async fn empty_composition_has_a_lossless_revision_and_no_connections()
 
 #[tokio::test]
 async fn limits_reject_wide_operations_and_deep_introspection() -> Result<(), SchemaError> {
-    let schema = compose(1, [])?;
+    let schema = compose(1, vec![])?;
     let fields = (0..=MAX_COMPLEXITY)
         .map(|i| format!("r{i}: revision "))
         .collect::<String>();
@@ -148,9 +148,21 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 async fn scoped_platform(url: &str) -> TestResult<Platform> {
     use diesel_async::pooled_connection::AsyncDieselConnectionManager;
-    use svod_kernel::storage::{PgPool, Storage};
+    use svod_kernel::{
+        plugin::Permission,
+        storage::{PgPool, Storage},
+    };
 
     let mut platform = Platform::new();
+    const QUERY_PERMISSIONS: &[Permission] = &[Permission::new(QUERY_ACTION, "Execute queries")];
+    const LOCAL_PERMISSIONS: &[Permission] = &[
+        Permission::new("local.read", "Read local records"),
+        Permission::new("local.details", "Read local record details"),
+    ];
+    platform.provide(Arc::new(StaticPermissions::new([
+        ("plugin-host", QUERY_PERMISSIONS),
+        ("local", LOCAL_PERMISSIONS),
+    ])?));
     let pool = PgPool::builder(AsyncDieselConnectionManager::new(url))
         .max_size(1)
         .build()?;
@@ -218,7 +230,7 @@ async fn static_sources_keep_distinct_namespaces_and_reject_duplicates() -> Test
     );
 
     // `compose` only receives RBAC-visible targets.
-    let restricted = compose(0, [Target::Static(first.clone())])?;
+    let restricted = compose(0, vec![(Target::Static(first.clone()), vec![0, 1])])?;
     let fields = restricted
         .execute("{ __type(name:\"Row_5_local_4_seed_all\") { fields { name } } }")
         .await;
@@ -265,13 +277,44 @@ async fn static_sources_keep_distinct_namespaces_and_reject_duplicates() -> Test
 }
 
 #[tokio::test]
+async fn static_source_cannot_require_undeclared_or_dynamic_permissions() -> TestResult {
+    let (_, source) = local_source(vec![]).await?;
+    let mut platform = scoped_platform("").await?;
+    for key in ["local.unknown", "integrations.example.read"] {
+        let mut contracts = source.contracts.clone();
+        contracts[1].required_permissions = vec![key.into()];
+        let plugin = GraphqlSourcesPlugin::new(vec![Arc::new(LocalSource {
+            id: "local",
+            contracts,
+            data: Vec::new(),
+            batches: std::sync::Mutex::default(),
+        })])?;
+        assert!(plugin.provide_ports(&mut platform).await.is_err(), "{key}");
+        assert!(platform.get::<GraphqlSourcesPlugin>().is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires SVOD_TEST_DATABASE_URL (isolated temporary tables)"]
-async fn static_source_visibility_follows_scoped_grants() -> TestResult {
+async fn static_source_visibility_and_execution_follow_all_scoped_grants() -> TestResult {
     use diesel_async::SimpleAsyncConnection;
     use svod_kernel::storage::Storage;
+
     let mut platform = scoped_platform(&std::env::var("SVOD_TEST_DATABASE_URL")?).await?;
-    let (_, source) = local_source(vec![]).await?;
-    GraphqlSourcesPlugin::new(vec![source])?
+    let (_, mut source) = local_source(vec![json!({"id":7,"ns":"rc1"})]).await?;
+    let local = Arc::get_mut(&mut source).ok_or("example source still shared")?;
+    local.contracts[1].required_permissions = vec!["local.read".into(), "local.details".into()];
+    let other = Arc::new(LocalSource {
+        id: "other",
+        contracts: vec![local.contracts[1].clone()],
+        data: vec![],
+        batches: std::sync::Mutex::default(),
+    });
+    local.contracts.push(serde_json::from_value(json!({
+        "name":"lookup","variant":"preview","version":1,"fields":{"label":"string"}
+    }))?);
+    GraphqlSourcesPlugin::new(vec![source.clone(), other])?
         .provide_ports(&mut platform)
         .await?;
     let state = Arc::new(platform);
@@ -283,31 +326,122 @@ async fn static_source_visibility_follows_scoped_grants() -> TestResult {
             .batch_execute(&migration.sql.replace("CREATE TABLE", "CREATE TEMP TABLE"))
             .await?;
     }
-    for granted in [false, true] {
-        if granted {
-            pool.get()
-                .await?
-                .batch_execute(
-                    "INSERT INTO asoc_rbac_roles VALUES ('reader');
-                INSERT INTO asoc_rbac_user_roles VALUES ('member','reader');
-                INSERT INTO asoc_rbac_permissions VALUES ('reader','queries.execute','local')",
-                )
-                .await?;
+
+    let user = local_user("member", "member");
+    let snapshot = Snapshot::default();
+    let introspection = r#"{
+        root: __type(name:"Query") { fields { name } }
+        connections: __type(name:"Connections") { fields { name } }
+        variants: __type(name:"Variants_5_local_lookup") { fields { name } }
+        row: __type(name:"Row_5_local_4_seed_all") { fields { name } }
+        links: __type(name:"LinkedConnections") { fields { name } }
+        protected: __type(name:"Row_5_local_6_lookup_by_key") { name }
+    }"#;
+    let inspect = |state: AppState, user: AuthUser| {
+        let snapshot = &snapshot;
+        async move {
+            let response =
+                execute_operation(state, user, snapshot, Request::new(introspection)).await?;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            Ok::<_, Box<dyn std::error::Error>>(response.data.into_json()?)
         }
-        let response = execute_operation(
-            state.clone(),
-            local_user("member", "member"),
-            &Snapshot::default(),
-            Request::new("{ __type(name:\"Query\") { fields { name } } }"),
+    };
+    let initial = inspect(state.clone(), user.clone()).await?;
+    assert_eq!(initial["root"]["fields"], json!([{"name":"revision"}]));
+    assert!(initial["connections"].is_null());
+
+    pool.get()
+        .await?
+        .batch_execute(
+            "INSERT INTO asoc_rbac_roles VALUES ('reader');
+             INSERT INTO asoc_rbac_user_roles VALUES ('member','reader');
+             INSERT INTO asoc_rbac_permissions VALUES
+                ('reader','queries.execute','local'), ('reader','queries.execute','other'),
+                ('reader','local.read','local'), ('reader','local.details','other')",
         )
         .await?;
-        assert!(response.errors.is_empty(), "{:?}", response.errors);
-        let data = response.data.into_json()?;
-        let fields = data["__type"]["fields"]
-            .as_array()
-            .ok_or("missing fields")?;
-        assert_eq!(fields.iter().any(|f| f["name"] == "connections"), granted);
-    }
+    let incomplete = inspect(state.clone(), user.clone()).await?;
+    assert_eq!(
+        incomplete["connections"]["fields"],
+        json!([{"name":"local"}])
+    );
+    assert_eq!(
+        incomplete["variants"]["fields"],
+        json!([{"name":"preview"}])
+    );
+    assert!(incomplete["links"].is_null());
+    assert!(incomplete["protected"].is_null());
+    let row_fields = incomplete["row"]["fields"]
+        .as_array()
+        .ok_or("missing row fields")?;
+    assert!(
+        !row_fields
+            .iter()
+            .any(|field| matches!(field["name"].as_str(), Some("_join" | "cachedLookup")))
+    );
+
+    pool.get()
+        .await?
+        .batch_execute(
+            "INSERT INTO asoc_rbac_permissions VALUES ('reader','local.details','local')",
+        )
+        .await?;
+    let granted = inspect(state.clone(), user.clone()).await?;
+    assert_eq!(granted["links"]["fields"], json!([{"name":"local"}]));
+    assert!(granted["protected"].is_object());
+    let operation = r#"{ connections { local {
+        lookup { by_key(id:7,namespace:"rc1") { label } }
+        seed { all {
+            cachedLookup { label }
+            _join { local { lookup { by_key(id:"id",namespace:"ns") { label } } } }
+        } }
+    } } }"#;
+    let schema = schema_for(&state, &user, &snapshot).await?;
+    let request = || {
+        Request::new(operation).data(Caller {
+            state: state.clone(),
+            user: user.clone(),
+            calls: AtomicUsize::new(0),
+            loads: batch::Loads::default(),
+        })
+    };
+    let response = schema.execute(request()).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let data = response.data.into_json()?;
+    let local = &data["connections"]["local"];
+    assert_eq!(local["lookup"]["by_key"], json!([{"label":"member:rc1:7"}]));
+    assert_eq!(
+        local["seed"]["all"][0]["cachedLookup"],
+        local["lookup"]["by_key"]
+    );
+    assert_eq!(
+        local["seed"]["all"][0]["_join"]["local"]["lookup"]["by_key"],
+        local["lookup"]["by_key"]
+    );
+    let batch_count = source.batches.lock().map_err(|_| "poisoned")?.len();
+
+    pool.get()
+        .await?
+        .batch_execute(
+            "DELETE FROM asoc_rbac_permissions
+             WHERE role_name = 'reader' AND action = 'local.details' AND scope = 'local'",
+        )
+        .await?;
+    // Resolvers must deny the call even if the request's schema still includes the fields.
+    let response = schema.execute(request()).await;
+    let errors = serde_json::to_value(response.errors)?;
+    let errors = errors.as_array().ok_or("missing errors")?;
+    assert_eq!(errors.len(), 3);
+    assert!(
+        errors
+            .iter()
+            .all(|error| error["extensions"]["code"] == "FORBIDDEN")
+    );
+    assert_eq!(
+        source.batches.lock().map_err(|_| "poisoned")?.len(),
+        batch_count
+    );
+    assert_eq!(inspect(state.clone(), user.clone()).await?, incomplete);
     Ok(())
 }
 
@@ -617,6 +751,7 @@ async fn declared_scalars_round_trip_from_variables_and_rows()
         fields: scalars,
         publish: false,
         relations: BTreeMap::new(),
+        required_permissions: Vec::new(),
     };
     let schema = echo_schema(&q)?;
     let operation = "query ($n: Int!) { info { current(count: $n, label: \"ok\", ratio: 1.5, ready: true) { label count ratio ready } } }";

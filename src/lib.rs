@@ -30,10 +30,11 @@ use svod_kernel::{
     domain::access::AuthUser,
     error::{ApiResult, AppError},
     platform::{Platform, Port},
-    plugin::{Plugin, PluginDep, PluginManifest},
+    plugin::{Plugin, PluginDep, PluginManifest, StaticPermissions},
     session::CurrentUser,
 };
 use svod_plugin_host::{Connection, Query, Registry, Relation, Scalar, Snapshot};
+use svod_plugin_rbac::{PermissionSet, authorize_all};
 use utoipa::{OpenApi, ToSchema};
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -104,6 +105,20 @@ impl Plugin for GraphqlSourcesPlugin {
     }
 
     async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
+        let permissions = platform.get::<StaticPermissions>();
+        for source in self.0.iter() {
+            for query in source.queries() {
+                for key in &query.required_permissions {
+                    anyhow::ensure!(
+                        permissions.as_ref().is_some_and(|p| p.contains(key)),
+                        "Undeclared static permission {key} for {}.{}.{}",
+                        source.id(),
+                        query.name,
+                        query.variant
+                    );
+                }
+            }
+        }
         platform.provide(Arc::new(self.clone()));
         Ok(())
     }
@@ -210,27 +225,7 @@ async fn execute_operation(
     snapshot: &Snapshot,
     request: Request,
 ) -> ApiResult<async_graphql::Response> {
-    let mut visible: Vec<_> = snapshot
-        .visible_connections(&state, &user, QUERY_ACTION, |c| !c.queries.is_empty())
-        .await?
-        .map(|connection| Target::Dynamic(Arc::clone(connection)))
-        .collect();
-    if let Some(sources) = state.get::<GraphqlSourcesPlugin>() {
-        for source in sources.0.iter() {
-            if snapshot.connections.contains_key(source.id()) {
-                continue;
-            }
-            match Registry::authorize_query_scope(&state, &user, source.id()).await {
-                Ok(()) => visible.push(Target::Static(source.clone())),
-                Err(AppError::Forbidden) => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    let schema = compose(snapshot.revision, visible).map_err(|error| {
-        tracing::error!(%error, "Cannot build GraphQL schema");
-        AppError::Internal("Cannot build GraphQL schema".into())
-    })?;
+    let schema = schema_for(&state, &user, snapshot).await?;
     Ok(schema
         .execute(request.data(Caller {
             state,
@@ -239,6 +234,44 @@ async fn execute_operation(
             loads: batch::Loads::default(),
         }))
         .await)
+}
+
+async fn schema_for(state: &AppState, user: &AuthUser, snapshot: &Snapshot) -> ApiResult<Schema> {
+    let sources = state.get::<GraphqlSourcesPlugin>();
+    let mut visible = Vec::new();
+    if sources.is_some() || snapshot.connections.values().any(|c| !c.queries.is_empty()) {
+        let permissions = PermissionSet::load(state, user).await?;
+        let targets = snapshot
+            .connections
+            .values()
+            .filter(|connection| !connection.queries.is_empty())
+            .map(|connection| Target::Dynamic(Arc::clone(connection)))
+            .chain(
+                sources
+                    .iter()
+                    .flat_map(|sources| sources.0.iter())
+                    .filter(|source| !snapshot.connections.contains_key(source.id()))
+                    .map(|source| Target::Static(Arc::clone(source))),
+            );
+        visible.extend(targets.filter_map(|target| {
+            let id = target.id();
+            if !permissions.allows(QUERY_ACTION, id) {
+                return None;
+            }
+            let variants: Vec<_> = target
+                .queries()
+                .iter()
+                .enumerate()
+                .filter(|(_, query)| permissions.allows_all(&query.required_permissions, id))
+                .map(|(index, _)| index)
+                .collect();
+            (!variants.is_empty()).then_some((target, variants))
+        }));
+    }
+    compose(snapshot.revision, visible).map_err(|error| {
+        tracing::error!(%error, "Cannot build GraphQL schema");
+        AppError::Internal("Cannot build GraphQL schema".into())
+    })
 }
 
 #[derive(Clone)]
@@ -313,6 +346,13 @@ impl Target {
             }
             Self::Static(source) => {
                 Registry::authorize_query_scope(&caller.state, &caller.user, source.id()).await?;
+                authorize_all(
+                    &caller.state,
+                    &caller.user,
+                    source.id(),
+                    &query.required_permissions,
+                )
+                .await?;
                 let results = source.load(&caller.user, query, args).await?;
                 if results.len() != args.len() {
                     return Err(batch::invalid_reply());
@@ -330,10 +370,7 @@ impl Target {
     }
 }
 
-fn compose(
-    revision: u64,
-    visible: impl IntoIterator<Item = Target>,
-) -> Result<Schema, SchemaError> {
+fn compose(revision: u64, visible: Vec<(Target, Vec<usize>)>) -> Result<Schema, SchemaError> {
     let mut schema = Schema::build("Query", None, None)
         .limit_depth(MAX_DEPTH)
         .limit_complexity(MAX_COMPLEXITY)
@@ -345,15 +382,16 @@ fn compose(
         })
         .description("Registry snapshot revision as a decimal string."),
     );
-    let visible: Vec<_> = visible.into_iter().collect();
     if !visible.is_empty() {
-        let has_links = visible
-            .iter()
-            .any(|c| c.queries().iter().any(|q| !q.inputs.is_empty()));
+        let has_links = visible.iter().any(|(target, variants)| {
+            variants
+                .iter()
+                .any(|&index| !target.queries()[index].inputs.is_empty())
+        });
         let mut connections = Object::new("Connections");
         let mut links = Object::new("LinkedConnections");
         let mut dto_types = Vec::new();
-        for (target_index, connection) in visible.iter().enumerate() {
+        for (target_index, (connection, allowed)) in visible.iter().enumerate() {
             let id = connection.id();
             let contracts = connection.queries();
             let connection_type = format!("Connection_{id}");
@@ -362,8 +400,11 @@ fn compose(
             let mut linked_object = Object::new(&linked_type);
             let mut linkable = false;
             let mut queries = BTreeMap::<&str, Vec<usize>>::new();
-            for (index, query) in contracts.iter().enumerate() {
-                queries.entry(&query.name).or_default().push(index);
+            for &index in allowed {
+                queries
+                    .entry(&contracts[index].name)
+                    .or_default()
+                    .push(index);
             }
             for (name, mut variants) in queries {
                 let query_type = format!("Variants_{}_{id}_{name}", id.len());
@@ -407,14 +448,13 @@ fn compose(
                     }
                     let mut output = dto::output_object(&query.fields, row_type, &mut dto_types);
                     for (name, relation) in &query.relations {
-                        if let Some((index, target)) = visible
+                        if let Some((index, (target, allowed))) = visible
                             .iter()
                             .enumerate()
-                            .find(|(_, target)| target.id() == relation.connection)
-                            && let Some((variant_index, contract)) = target
-                                .queries()
+                            .find(|(_, (target, _))| target.id() == relation.connection)
+                            && let Some((variant_index, contract)) = allowed
                                 .iter()
-                                .enumerate()
+                                .map(|&index| (index, &target.queries()[index]))
                                 .find(|(_, contract)| relation.matches_target(query, contract))
                         {
                             output = output.field(variant(
