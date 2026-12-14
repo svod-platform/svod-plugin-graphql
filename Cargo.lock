@@ -2097,7 +2097,6 @@ dependencies = [
  "serde_json",
  "svod-kernel",
  "svod-plugin-host",
- "svod-plugin-rbac",
  "tokio",
  "tower",
  "tracing",
@@ -2163,6 +2162,7 @@ dependencies = [
  "svod-plugin-protocol",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "tonic",
 ]
 

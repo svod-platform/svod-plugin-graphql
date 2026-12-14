@@ -25,7 +25,6 @@ use svod_kernel::{
     session::CurrentUser,
 };
 use svod_plugin_host::{Connection, Query, Registry, Scalar};
-use svod_plugin_rbac::authorize;
 use utoipa::{OpenApi, ToSchema};
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -110,18 +109,9 @@ async fn execute(
         return Err(AppError::Unauthorized);
     }
     let snapshot = state.require::<Registry>().snapshot();
-    let mut visible = Vec::new();
-    for connection in snapshot
-        .connections
-        .values()
-        .filter(|c| !c.queries.is_empty())
-    {
-        match authorize(&state, &user, QUERY_ACTION, &connection.id).await {
-            Ok(()) => visible.push(connection),
-            Err(AppError::Forbidden) => continue,
-            Err(error) => return Err(error),
-        }
-    }
+    let visible = snapshot
+        .visible_connections(&state, &user, QUERY_ACTION, |c| !c.queries.is_empty())
+        .await?;
     let schema = compose(snapshot.revision, visible).map_err(|error| {
         tracing::error!(%error, "Cannot build GraphQL schema");
         AppError::Internal("Cannot build GraphQL schema".into())
