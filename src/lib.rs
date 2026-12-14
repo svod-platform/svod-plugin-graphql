@@ -1,5 +1,8 @@
+mod batch;
+mod dto;
+
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -26,11 +29,11 @@ use svod_kernel::{
     AppState,
     domain::access::AuthUser,
     error::{ApiResult, AppError},
-    platform::Port,
+    platform::{Platform, Port},
     plugin::{Plugin, PluginDep, PluginManifest},
     session::CurrentUser,
 };
-use svod_plugin_host::{Connection, Query, Registry, Scalar};
+use svod_plugin_host::{Connection, Query, Registry, Relation, Scalar, Snapshot};
 use utoipa::{OpenApi, ToSchema};
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -40,6 +43,75 @@ const MAX_CALLS: usize = 64;
 const QUERY_ACTION: &str = "queries.execute";
 
 pub struct GraphqlPlugin;
+/// Необязательный статический источник для GraphQL. Один вызов `load` получает
+/// до `Connection::MAX_BATCH_SIZE` ключей одного варианта. Верните один результат
+/// на ключ в том же порядке. Учтите ограничения записей для переданного пользователя.
+#[async_trait::async_trait]
+pub trait StaticQuerySource: Send + Sync {
+    fn id(&self) -> &str;
+    fn queries(&self) -> &[Query];
+    async fn load(
+        &self,
+        user: &AuthUser,
+        query: &Query,
+        keys: &[JsonValue],
+    ) -> ApiResult<Vec<ApiResult<Vec<JsonValue>>>>;
+}
+
+#[derive(Clone)]
+pub struct GraphqlSourcesPlugin(Arc<[Arc<dyn StaticQuerySource>]>);
+
+svod_kernel::port!(GraphqlSourcesPlugin, "GraphqlStaticQuerySources");
+
+impl GraphqlSourcesPlugin {
+    pub fn new(sources: Vec<Arc<dyn StaticQuerySource>>) -> anyhow::Result<Self> {
+        anyhow::ensure!(!sources.is_empty(), "Нет источников GraphQL");
+        let mut ids = HashSet::new();
+        for source in &sources {
+            anyhow::ensure!(
+                ids.insert(source.id()),
+                "Источник GraphQL {} указан повторно",
+                source.id()
+            );
+            Query::validate_catalog(source.id(), source.queries())?;
+            anyhow::ensure!(
+                !source.queries().is_empty() && !source.queries().iter().any(|q| q.publish),
+                "Источник GraphQL {} должен объявлять запросы без публикации истории",
+                source.id()
+            );
+        }
+        Ok(Self(sources.into()))
+    }
+}
+
+#[async_trait::async_trait]
+impl Plugin for GraphqlSourcesPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "graphql-sources",
+            name: "Дополнительные источники GraphQL",
+            version: env!("CARGO_PKG_VERSION"),
+            kernel: "0.4",
+            deps: &[PluginDep {
+                id: "graphql",
+                version: "0.1",
+            }],
+            default_enabled: true,
+            requires: &[],
+            provides: &[Self::NAME],
+            features: &[],
+        }
+    }
+
+    async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
+        platform.provide(Arc::new(self.clone()));
+        Ok(())
+    }
+
+    fn routes(&self) -> Router<AppState> {
+        Router::new()
+    }
+}
 
 impl Plugin for GraphqlPlugin {
     fn manifest(&self) -> PluginManifest {
@@ -94,6 +166,7 @@ struct Caller {
     state: AppState,
     user: AuthUser,
     calls: AtomicUsize,
+    loads: batch::Loads,
 }
 
 fn reserve_call(calls: &AtomicUsize) -> async_graphql::Result<()> {
@@ -125,32 +198,146 @@ async fn execute(
         return Err(AppError::Unauthorized);
     }
     let snapshot = state.require::<Registry>().snapshot();
-    let visible = snapshot
+    let mut request = Request::new(body.query).variables(body.variables.unwrap_or_default());
+    request.operation_name = body.operation_name;
+    let response = execute_operation(state, user, &snapshot, request).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)))
+}
+
+async fn execute_operation(
+    state: AppState,
+    user: AuthUser,
+    snapshot: &Snapshot,
+    request: Request,
+) -> ApiResult<async_graphql::Response> {
+    let mut visible: Vec<_> = snapshot
         .visible_connections(&state, &user, QUERY_ACTION, |c| !c.queries.is_empty())
-        .await?;
+        .await?
+        .map(|connection| Target::Dynamic(Arc::clone(connection)))
+        .collect();
+    if let Some(sources) = state.get::<GraphqlSourcesPlugin>() {
+        for source in sources.0.iter() {
+            if snapshot.connections.contains_key(source.id()) {
+                continue;
+            }
+            match Registry::authorize_query_scope(&state, &user, source.id()).await {
+                Ok(()) => visible.push(Target::Static(source.clone())),
+                Err(AppError::Forbidden) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
     let schema = compose(snapshot.revision, visible).map_err(|error| {
         tracing::error!(%error, "Cannot build GraphQL schema");
         AppError::Internal("Cannot build GraphQL schema".into())
     })?;
-    let mut request = Request::new(body.query).variables(body.variables.unwrap_or_default());
-    request.operation_name = body.operation_name;
-    let response = schema
+    Ok(schema
         .execute(request.data(Caller {
             state,
             user,
             calls: AtomicUsize::new(0),
+            loads: batch::Loads::default(),
         }))
-        .await;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)))
+        .await)
 }
 
-fn compose<'a>(
+#[derive(Clone)]
+enum Target {
+    Dynamic(Arc<Connection>),
+    Static(Arc<dyn StaticQuerySource>),
+}
+
+impl Target {
+    fn id(&self) -> &str {
+        match self {
+            Self::Dynamic(connection) => &connection.id,
+            Self::Static(source) => source.id(),
+        }
+    }
+
+    fn queries(&self) -> &[Query] {
+        match self {
+            Self::Dynamic(connection) => &connection.queries,
+            Self::Static(source) => source.queries(),
+        }
+    }
+
+    async fn call(
+        &self,
+        caller: &Caller,
+        query: &Query,
+        args: JsonValue,
+    ) -> ApiResult<Vec<JsonValue>> {
+        match self {
+            Self::Dynamic(connection) => {
+                connection
+                    .call(&caller.state, &caller.user, query, args)
+                    .await
+            }
+            Self::Static(_) => {
+                query.validate_args(&args)?;
+                let mut results = self.call_batch(caller, query, &[args]).await?;
+                results.pop().ok_or_else(batch::invalid_reply)?
+            }
+        }
+    }
+
+    fn batch_size(&self) -> usize {
+        match self {
+            Self::Dynamic(connection) if !connection.supports_query_batch() => 1,
+            _ => Connection::MAX_BATCH_SIZE,
+        }
+    }
+
+    async fn call_batch(
+        &self,
+        caller: &Caller,
+        query: &Query,
+        args: &[JsonValue],
+    ) -> ApiResult<Vec<ApiResult<Vec<JsonValue>>>> {
+        match self {
+            Self::Dynamic(connection) if !connection.supports_query_batch() => {
+                let [arg] = args else {
+                    return Err(batch::invalid_reply());
+                };
+                Ok(vec![
+                    connection
+                        .call(&caller.state, &caller.user, query, arg.clone())
+                        .await,
+                ])
+            }
+            Self::Dynamic(connection) => {
+                connection
+                    .call_batch(&caller.state, &caller.user, query, args)
+                    .await
+            }
+            Self::Static(source) => {
+                Registry::authorize_query_scope(&caller.state, &caller.user, source.id()).await?;
+                let results = source.load(&caller.user, query, args).await?;
+                if results.len() != args.len() {
+                    return Err(batch::invalid_reply());
+                }
+                Ok(results
+                    .into_iter()
+                    .map(|result| {
+                        let rows = result?;
+                        query.validate_rows(&rows)?;
+                        Ok(rows)
+                    })
+                    .collect())
+            }
+        }
+    }
+}
+
+fn compose(
     revision: u64,
-    visible: impl IntoIterator<Item = &'a Arc<Connection>>,
+    visible: impl IntoIterator<Item = Target>,
 ) -> Result<Schema, SchemaError> {
     let mut schema = Schema::build("Query", None, None)
         .limit_depth(MAX_DEPTH)
-        .limit_complexity(MAX_COMPLEXITY);
+        .limit_complexity(MAX_COMPLEXITY)
+        .extension(dto::NullableListItems);
     let revision = Value::String(revision.to_string());
     let mut root = Object::new("Query").field(
         Field::new("revision", TypeRef::named_nn(TypeRef::STRING), move |_| {
@@ -162,18 +349,20 @@ fn compose<'a>(
     if !visible.is_empty() {
         let has_links = visible
             .iter()
-            .any(|c| c.queries.iter().any(|q| !q.inputs.is_empty()));
+            .any(|c| c.queries().iter().any(|q| !q.inputs.is_empty()));
         let mut connections = Object::new("Connections");
         let mut links = Object::new("LinkedConnections");
-        for connection in visible {
-            let id = &connection.id;
+        let mut dto_types = Vec::new();
+        for (target_index, connection) in visible.iter().enumerate() {
+            let id = connection.id();
+            let contracts = connection.queries();
             let connection_type = format!("Connection_{id}");
             let mut connection_object = Object::new(&connection_type);
             let linked_type = format!("LinkedConnection_{id}");
             let mut linked_object = Object::new(&linked_type);
             let mut linkable = false;
             let mut queries = BTreeMap::<&str, Vec<usize>>::new();
-            for (index, query) in connection.queries.iter().enumerate() {
+            for (index, query) in contracts.iter().enumerate() {
                 queries.entry(&query.name).or_default().push(index);
             }
             for (name, mut variants) in queries {
@@ -182,22 +371,61 @@ fn compose<'a>(
                 let linked_query_type = format!("Linked{query_type}");
                 let mut linked_query = Object::new(&linked_query_type);
                 let mut has_inputs = false;
-                variants.sort_unstable_by_key(|&index| &connection.queries[index].variant);
+                variants.sort_unstable_by_key(|&index| &contracts[index].variant);
                 for index in variants {
-                    let query = &connection.queries[index];
-                    let row_type = format!(
-                        "Row_{}_{id}_{}_{name}_{}",
-                        id.len(),
-                        name.len(),
-                        query.variant
+                    let query = &contracts[index];
+                    let row_type = row_type(id, query);
+                    let key = (target_index, index);
+                    let mut field = variant(
+                        &query.variant,
+                        connection,
+                        key,
+                        &row_type,
+                        Invocation::Direct,
                     );
-                    query_object = query_object.field(variant(connection, index, &row_type, false));
+                    for argument in dto::input_fields(
+                        &query.inputs,
+                        &format!("Input_{row_type}"),
+                        &mut dto_types,
+                    ) {
+                        field = field.argument(argument);
+                    }
+                    query_object = query_object.field(field);
                     if !query.inputs.is_empty() {
                         has_inputs = true;
-                        linked_query =
-                            linked_query.field(variant(connection, index, &row_type, true));
+                        let mut field =
+                            variant(&query.variant, connection, key, &row_type, Invocation::Join);
+                        for (name, ty) in &query.inputs {
+                            let ty = if matches!(ty, Scalar::Optional(_)) {
+                                TypeRef::named(TypeRef::STRING)
+                            } else {
+                                TypeRef::named_nn(TypeRef::STRING)
+                            };
+                            field = field.argument(InputValue::new(name, ty));
+                        }
+                        linked_query = linked_query.field(field);
                     }
-                    let mut output = row(query, row_type);
+                    let mut output = dto::output_object(&query.fields, row_type, &mut dto_types);
+                    for (name, relation) in &query.relations {
+                        if let Some((index, target)) = visible
+                            .iter()
+                            .enumerate()
+                            .find(|(_, target)| target.id() == relation.connection)
+                            && let Some((variant_index, contract)) = target
+                                .queries()
+                                .iter()
+                                .enumerate()
+                                .find(|(_, contract)| relation.matches_target(query, contract))
+                        {
+                            output = output.field(variant(
+                                name,
+                                target,
+                                (index, variant_index),
+                                &self::row_type(target.id(), contract),
+                                Invocation::Relation(Arc::new(relation.clone())),
+                            ));
+                        }
+                    }
                     if has_links && !query.fields.contains_key("_join") {
                         output =
                             output.field(link_namespace("_join", "LinkedConnections").description(
@@ -226,6 +454,9 @@ fn compose<'a>(
         }
         root = root.field(namespace("connections", "Connections"));
         schema = schema.register(connections);
+        for ty in dto_types {
+            schema = schema.register(ty);
+        }
     }
     schema.register(root).finish()
 }
@@ -239,125 +470,134 @@ fn namespace(name: &str, ty: impl Into<String>) -> Field {
 fn link_namespace(name: &str, ty: impl Into<String>) -> Field {
     Field::new(name, TypeRef::named_nn(ty), |ctx| {
         FieldFuture::new(async move {
-            let parent = ctx.parent_value.try_downcast_ref::<JsonValue>()?;
+            let parent = ctx.parent_value.try_downcast_ref::<Row>()?;
             Ok(Some(FieldValue::borrowed_any(parent)))
         })
     })
 }
 
-fn scalar(ty: Scalar) -> &'static str {
-    match ty {
-        Scalar::String => TypeRef::STRING,
-        Scalar::Int => TypeRef::INT,
-        Scalar::Float => TypeRef::FLOAT,
-        Scalar::Boolean => TypeRef::BOOLEAN,
-    }
-}
-
-fn row(query: &Query, ty: String) -> Object {
-    let mut row = Object::new(ty);
-    for (name, &ty) in &query.fields {
-        let key = name.clone();
-        row = row.field(Field::new(
-            name,
-            TypeRef::named_nn(scalar(ty)),
-            move |ctx| {
-                let value = ctx
-                    .parent_value
-                    .try_downcast_ref::<JsonValue>()
-                    .ok()
-                    .and_then(|row| row.get(&key))
-                    .cloned()
-                    .and_then(|value| Value::from_json(value).ok());
-                FieldFuture::from_value(value)
-            },
-        ));
-    }
-    row
-}
-
-fn variant(connection: &Arc<Connection>, index: usize, row_type: &str, linked: bool) -> Field {
-    let query = &connection.queries[index];
-    let target = Arc::clone(connection);
-    let mut field = Field::new(
-        &query.variant,
-        TypeRef::named_nn_list(row_type),
-        move |ctx| {
-            let target = Arc::clone(&target);
-            FieldFuture::new(async move {
-                let query = &target.queries[index];
-                let caller = ctx.data::<Caller>()?;
-                let args = if linked {
-                    linked_arguments(&ctx, query)
-                } else {
-                    arguments(&ctx, query)
-                };
-                let result = match args.and_then(|args| {
-                    reserve_call(&caller.calls)?;
-                    Ok(args)
-                }) {
-                    Ok(args) => target
-                        .call(&caller.state, &caller.user, query, args)
-                        .await
-                        .map_err(call_error),
-                    Err(error) => Err(error),
-                };
-                match result {
-                    Ok(rows) => Ok(Some(FieldValue::list(
-                        rows.into_iter().map(FieldValue::owned_any),
-                    ))),
-                    Err(error) => {
-                        // A failed variant is null without discarding successful siblings.
-                        let error = error.into_server_error(ctx.ctx.item.pos);
-                        ctx.add_error(ctx.set_error_path(error));
-                        Ok(None)
-                    }
-                }
-            })
-        },
+fn row_type(id: &str, query: &Query) -> String {
+    format!(
+        "Row_{}_{id}_{}_{}_{}",
+        id.len(),
+        query.name.len(),
+        query.name,
+        query.variant
     )
-    .description(format!("Query contract version: {}.", query.version));
-    for (name, &ty) in &query.inputs {
-        let input = if linked {
-            InputValue::new(name, TypeRef::named_nn(TypeRef::STRING))
-                .description(format!("Parent field of type {}", scalar(ty)))
-        } else {
-            InputValue::new(name, TypeRef::named_nn(scalar(ty)))
-        };
-        field = field.argument(input);
+}
+
+struct Row {
+    rows: Arc<Vec<JsonValue>>,
+    index: usize,
+}
+
+impl Row {
+    fn get(&self, key: &str) -> Option<&JsonValue> {
+        self.rows[self.index].get(key)
     }
-    field
+
+    fn list(rows: Arc<Vec<JsonValue>>) -> FieldValue<'static> {
+        FieldValue::list((0..rows.len()).map(|index| {
+            FieldValue::owned_any(Self {
+                rows: Arc::clone(&rows),
+                index,
+            })
+        }))
+    }
+}
+
+#[derive(Clone)]
+enum Invocation {
+    Direct,
+    Join,
+    Relation(Arc<Relation>),
+}
+
+fn variant(
+    name: &str,
+    connection: &Target,
+    key: (usize, usize),
+    row_type: &str,
+    invocation: Invocation,
+) -> Field {
+    let version = connection.queries()[key.1].version;
+    let target = connection.clone();
+    Field::new(name, TypeRef::named_nn_list(row_type), move |ctx| {
+        let target = target.clone();
+        let invocation = invocation.clone();
+        FieldFuture::new(async move {
+            let query = &target.queries()[key.1];
+            let caller = ctx.data::<Caller>()?;
+            let args = match &invocation {
+                Invocation::Direct => dto::arguments(&ctx, query),
+                Invocation::Join => linked_arguments(&ctx, query),
+                Invocation::Relation(relation) => relation_arguments(&ctx, relation),
+            };
+            let result = match args.and_then(|args| {
+                reserve_call(&caller.calls)?;
+                Ok(args)
+            }) {
+                Ok(args) if matches!(invocation, Invocation::Direct) => target
+                    .call(caller, query, args)
+                    .await
+                    .map(Arc::new)
+                    .map_err(call_error),
+                Ok(args) => caller.loads.load(caller, &target, key, query, args).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(rows) => Ok(Some(Row::list(rows))),
+                Err(error) => {
+                    // A failed variant is null without discarding successful siblings.
+                    let error = error.into_server_error(ctx.ctx.item.pos);
+                    ctx.add_error(ctx.set_error_path(error));
+                    Ok(None)
+                }
+            }
+        })
+    })
+    .description(format!("Query contract version: {version}."))
+}
+
+fn relation_arguments(
+    ctx: &ResolverContext<'_>,
+    relation: &Relation,
+) -> async_graphql::Result<JsonValue> {
+    let source = ctx.parent_value.try_downcast_ref::<Row>()?;
+    Ok(JsonValue::Object(
+        relation
+            .keys
+            .iter()
+            .filter_map(|(input, key)| Some((input.clone(), source.get(key)?.clone())))
+            .collect(),
+    ))
 }
 
 fn linked_arguments(ctx: &ResolverContext<'_>, query: &Query) -> async_graphql::Result<JsonValue> {
-    let source = ctx.parent_value.try_downcast_ref::<JsonValue>()?;
+    let source = ctx.parent_value.try_downcast_ref::<Row>()?;
     let mut args = serde_json::Map::new();
-    for input in query.inputs.keys() {
-        let key = ctx.args.try_get(input)?.string()?;
-        let value = source.get(key).ok_or_else(|| {
-            Error::new(format!("Unknown parent field for {input}"))
-                .extend_with(|_, ext| ext.set("code", "BAD_USER_INPUT"))
-        })?;
-        args.insert(input.clone(), value.clone());
+    for (input, ty) in &query.inputs {
+        let optional = matches!(ty, Scalar::Optional(_));
+        let Some(key) = ctx.args.get(input) else {
+            if optional {
+                continue;
+            }
+            return Err(bad_join_key(input));
+        };
+        let key = key.string()?;
+        match source.get(key) {
+            Some(value) => {
+                args.insert(input.clone(), value.clone());
+            }
+            None => return Err(bad_join_key(input)),
+        }
     }
     Ok(JsonValue::Object(args))
 }
 
-fn arguments(ctx: &ResolverContext<'_>, query: &Query) -> async_graphql::Result<JsonValue> {
-    let mut args = serde_json::Map::new();
-    for (name, &ty) in &query.inputs {
-        let value = ctx.args.try_get(name)?;
-        let value = if ty == Scalar::Int {
-            let n = i32::try_from(value.i64()?).map_err(|_| {
-                Error::new(format!("Argument {name} must be a signed 32-bit integer"))
-            })?;
-            JsonValue::from(n)
-        } else {
-            serde_json::to_value(value.as_value()).map_err(|error| Error::new(error.to_string()))?
-        };
-        args.insert(name.clone(), value);
-    }
-    Ok(JsonValue::Object(args))
+fn bad_join_key(input: &str) -> Error {
+    Error::new(format!("Unknown parent field for {input}"))
+        .extend_with(|_, ext| ext.set("code", "BAD_USER_INPUT"))
 }
 
 fn call_error(error: AppError) -> Error {
