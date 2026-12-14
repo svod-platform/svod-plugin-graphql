@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use async_graphql::{
     Error, ErrorExtensions, Request, Value, Variables,
@@ -30,6 +36,7 @@ use utoipa::{OpenApi, ToSchema};
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 16;
 const MAX_COMPLEXITY: usize = 512;
+const MAX_CALLS: usize = 64;
 const QUERY_ACTION: &str = "queries.execute";
 
 pub struct GraphqlPlugin;
@@ -86,6 +93,15 @@ struct GraphqlRequest {
 struct Caller {
     state: AppState,
     user: AuthUser,
+    calls: AtomicUsize,
+}
+
+fn reserve_call(calls: &AtomicUsize) -> async_graphql::Result<()> {
+    if calls.fetch_add(1, Ordering::Relaxed) >= MAX_CALLS {
+        return Err(Error::new("Operation exceeds the integration call limit")
+            .extend_with(|_, ext| ext.set("code", "CALL_LIMIT")));
+    }
+    Ok(())
 }
 
 #[utoipa::path(post, path = "/api/v1/graphql", tag = "GraphQL",
@@ -118,7 +134,13 @@ async fn execute(
     })?;
     let mut request = Request::new(body.query).variables(body.variables.unwrap_or_default());
     request.operation_name = body.operation_name;
-    let response = schema.execute(request.data(Caller { state, user })).await;
+    let response = schema
+        .execute(request.data(Caller {
+            state,
+            user,
+            calls: AtomicUsize::new(0),
+        }))
+        .await;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)))
 }
 
@@ -136,13 +158,20 @@ fn compose<'a>(
         })
         .description("Registry snapshot revision as a decimal string."),
     );
-    let mut visible = visible.into_iter().peekable();
-    if visible.peek().is_some() {
+    let visible: Vec<_> = visible.into_iter().collect();
+    if !visible.is_empty() {
+        let has_links = visible
+            .iter()
+            .any(|c| c.queries.iter().any(|q| !q.inputs.is_empty()));
         let mut connections = Object::new("Connections");
+        let mut links = Object::new("LinkedConnections");
         for connection in visible {
             let id = &connection.id;
             let connection_type = format!("Connection_{id}");
             let mut connection_object = Object::new(&connection_type);
+            let linked_type = format!("LinkedConnection_{id}");
+            let mut linked_object = Object::new(&linked_type);
+            let mut linkable = false;
             let mut queries = BTreeMap::<&str, Vec<usize>>::new();
             for (index, query) in connection.queries.iter().enumerate() {
                 queries.entry(&query.name).or_default().push(index);
@@ -150,6 +179,9 @@ fn compose<'a>(
             for (name, mut variants) in queries {
                 let query_type = format!("Variants_{}_{id}_{name}", id.len());
                 let mut query_object = Object::new(&query_type);
+                let linked_query_type = format!("Linked{query_type}");
+                let mut linked_query = Object::new(&linked_query_type);
+                let mut has_inputs = false;
                 variants.sort_unstable_by_key(|&index| &connection.queries[index].variant);
                 for index in variants {
                     let query = &connection.queries[index];
@@ -159,14 +191,38 @@ fn compose<'a>(
                         name.len(),
                         query.variant
                     );
-                    query_object = query_object.field(variant(connection, index, &row_type));
-                    schema = schema.register(row(query, row_type));
+                    query_object = query_object.field(variant(connection, index, &row_type, false));
+                    if !query.inputs.is_empty() {
+                        has_inputs = true;
+                        linked_query =
+                            linked_query.field(variant(connection, index, &row_type, true));
+                    }
+                    let mut output = row(query, row_type);
+                    if has_links && !query.fields.contains_key("_join") {
+                        output =
+                            output.field(link_namespace("_join", "LinkedConnections").description(
+                                "Map each target input to the name of a field in this row.",
+                            ));
+                    }
+                    schema = schema.register(output);
+                }
+                if has_inputs {
+                    linkable = true;
+                    linked_object = linked_object.field(link_namespace(name, linked_query_type));
+                    schema = schema.register(linked_query);
                 }
                 connection_object = connection_object.field(namespace(name, query_type));
                 schema = schema.register(query_object);
             }
+            if linkable {
+                links = links.field(link_namespace(id, linked_type));
+                schema = schema.register(linked_object);
+            }
             connections = connections.field(namespace(id, connection_type));
             schema = schema.register(connection_object);
+        }
+        if has_links {
+            schema = schema.register(links);
         }
         root = root.field(namespace("connections", "Connections"));
         schema = schema.register(connections);
@@ -177,6 +233,15 @@ fn compose<'a>(
 fn namespace(name: &str, ty: impl Into<String>) -> Field {
     Field::new(name, TypeRef::named_nn(ty), |_| {
         FieldFuture::from_value(Some(Value::Null))
+    })
+}
+
+fn link_namespace(name: &str, ty: impl Into<String>) -> Field {
+    Field::new(name, TypeRef::named_nn(ty), |ctx| {
+        FieldFuture::new(async move {
+            let parent = ctx.parent_value.try_downcast_ref::<JsonValue>()?;
+            Ok(Some(FieldValue::borrowed_any(parent)))
+        })
     })
 }
 
@@ -211,7 +276,7 @@ fn row(query: &Query, ty: String) -> Object {
     row
 }
 
-fn variant(connection: &Arc<Connection>, index: usize, row_type: &str) -> Field {
+fn variant(connection: &Arc<Connection>, index: usize, row_type: &str, linked: bool) -> Field {
     let query = &connection.queries[index];
     let target = Arc::clone(connection);
     let mut field = Field::new(
@@ -222,7 +287,15 @@ fn variant(connection: &Arc<Connection>, index: usize, row_type: &str) -> Field 
             FieldFuture::new(async move {
                 let query = &target.queries[index];
                 let caller = ctx.data::<Caller>()?;
-                let result = match arguments(&ctx, query) {
+                let args = if linked {
+                    linked_arguments(&ctx, query)
+                } else {
+                    arguments(&ctx, query)
+                };
+                let result = match args.and_then(|args| {
+                    reserve_call(&caller.calls)?;
+                    Ok(args)
+                }) {
                     Ok(args) => target
                         .call(&caller.state, &caller.user, query, args)
                         .await
@@ -245,9 +318,29 @@ fn variant(connection: &Arc<Connection>, index: usize, row_type: &str) -> Field 
     )
     .description(format!("Query contract version: {}.", query.version));
     for (name, &ty) in &query.inputs {
-        field = field.argument(InputValue::new(name, TypeRef::named_nn(scalar(ty))));
+        let input = if linked {
+            InputValue::new(name, TypeRef::named_nn(TypeRef::STRING))
+                .description(format!("Parent field of type {}", scalar(ty)))
+        } else {
+            InputValue::new(name, TypeRef::named_nn(scalar(ty)))
+        };
+        field = field.argument(input);
     }
     field
+}
+
+fn linked_arguments(ctx: &ResolverContext<'_>, query: &Query) -> async_graphql::Result<JsonValue> {
+    let source = ctx.parent_value.try_downcast_ref::<JsonValue>()?;
+    let mut args = serde_json::Map::new();
+    for input in query.inputs.keys() {
+        let key = ctx.args.try_get(input)?.string()?;
+        let value = source.get(key).ok_or_else(|| {
+            Error::new(format!("Unknown parent field for {input}"))
+                .extend_with(|_, ext| ext.set("code", "BAD_USER_INPUT"))
+        })?;
+        args.insert(input.clone(), value.clone());
+    }
+    Ok(JsonValue::Object(args))
 }
 
 fn arguments(ctx: &ResolverContext<'_>, query: &Query) -> async_graphql::Result<JsonValue> {
@@ -275,6 +368,7 @@ fn call_error(error: AppError) -> Error {
             ("Invalid query arguments", "BAD_USER_INPUT")
         }
         AppError::BadGateway(_) => ("Integration query failed", "UPSTREAM_ERROR"),
+        AppError::NotConfigured(_) => ("Integration unavailable", "UNAVAILABLE"),
         _ => ("Query failed", "INTERNAL_SERVER_ERROR"),
     };
     Error::new(message).extend_with(|_, extensions| extensions.set("code", code))

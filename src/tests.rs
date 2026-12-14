@@ -90,6 +90,75 @@ async fn limits_reject_wide_operations_and_deep_introspection() -> Result<(), Sc
     Ok(())
 }
 
+#[test]
+fn operation_budget_applies_to_the_whole_fanout() {
+    let calls = AtomicUsize::new(0);
+    for _ in 0..MAX_CALLS {
+        assert!(reserve_call(&calls).is_ok());
+    }
+    assert!(reserve_call(&calls).is_err());
+}
+
+#[tokio::test]
+async fn linked_arguments_keep_both_parts_of_a_composite_key()
+-> Result<(), Box<dyn std::error::Error>> {
+    let query: Query = serde_json::from_value(json!({
+        "name":"lookup", "variant":"by_key", "version":1,
+        "inputs":{"revision":"int", "package":"string"}, "fields":{"name":"string"}
+    }))?;
+    let lookup = Field::new("by_key", TypeRef::named_nn(TypeRef::STRING), move |ctx| {
+        let result = linked_arguments(&ctx, &query);
+        FieldFuture::new(async move { Ok(Some(Value::String(result?.to_string()))) })
+    })
+    .argument(InputValue::new(
+        "revision",
+        TypeRef::named_nn(TypeRef::STRING),
+    ))
+    .argument(InputValue::new(
+        "package",
+        TypeRef::named_nn(TypeRef::STRING),
+    ));
+    let schema = Schema::build("Query", None, None)
+        .register(Object::new("Query").field(Field::new(
+            "release",
+            TypeRef::named_nn("Row"),
+            |_| {
+                FieldFuture::new(async {
+                    Ok(Some(FieldValue::owned_any(
+                        json!({"rev":17,"pkg":"libfoo"}),
+                    )))
+                })
+            },
+        )))
+        .register(Object::new("Row").field(link_namespace("_join", "Targets")))
+        .register(Object::new("Targets").field(link_namespace("analysis", "Lookup")))
+        .register(Object::new("Lookup").field(lookup))
+        .finish()?;
+    let operation =
+        r#"{ release { _join { analysis { by_key(revision:"rev",package:"pkg") } } } }"#;
+    let response = schema.execute(operation).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let data = response.data.into_json()?;
+    assert_eq!(
+        serde_json::from_str::<JsonValue>(
+            data["release"]["_join"]["analysis"]["by_key"]
+                .as_str()
+                .ok_or("missing composite key")?
+        )?,
+        json!({"revision":17,"package":"libfoo"})
+    );
+    let missing = schema
+        .execute(operation.replace("\"rev\"", "\"absent\""))
+        .await;
+    assert!(
+        missing
+            .errors
+            .iter()
+            .any(|error| error.message.contains("revision"))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn declared_scalars_round_trip_from_variables_and_rows()
 -> Result<(), Box<dyn std::error::Error>> {
