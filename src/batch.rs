@@ -75,7 +75,7 @@ impl Loads {
         let results = batch
             .results
             .get_or_init(|| async {
-                // Соседние резолверы могут добавить ключи до первого обращения к источнику.
+                // Adjacent resolvers may add keys before the source is first accessed.
                 if target.batch_size() > 1 {
                     tokio::task::yield_now().await;
                 }
@@ -100,5 +100,5 @@ impl Loads {
 }
 
 pub(super) fn invalid_reply() -> AppError {
-    AppError::BadGateway("Число результатов не соответствует числу ключей пакета".into())
+    AppError::BadGateway("Number of results does not match the number of package keys".into())
 }

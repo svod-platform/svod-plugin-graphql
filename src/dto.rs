@@ -26,6 +26,7 @@ fn type_ref(ty: &Scalar, register: impl FnOnce(&Fields) -> String) -> TypeRef {
         Scalar::Int => TypeRef::named(TypeRef::INT),
         Scalar::Float => TypeRef::named(TypeRef::FLOAT),
         Scalar::Boolean => TypeRef::named(TypeRef::BOOLEAN),
+        Scalar::Json => TypeRef::named("JSON"),
         Scalar::List(item) => TypeRef::List(Box::new(type_ref(item, register))),
         Scalar::Object(fields) => TypeRef::named(register(fields)),
         Scalar::Nullable(inner) | Scalar::Optional(inner) => {
@@ -59,6 +60,7 @@ pub(super) fn input_fields(fields: &Fields, name: &str, types: &mut Vec<Type>) -
 pub(super) fn output_object(fields: &Fields, name: String, types: &mut Vec<Type>) -> Object {
     let mut object = Object::new(&name);
     for (field, ty) in fields {
+        let as_json = matches_json(ty);
         let ty = type_ref(ty, |fields| {
             let child = format!("Dto_{}_{name}_{field}", name.len());
             let output = output_object(fields, child.clone(), types);
@@ -78,14 +80,32 @@ pub(super) fn output_object(fields: &Fields, name: String, types: &mut Vec<Type>
                             .and_then(|obj| obj.get(&key))
                     });
                 async move {
-                    Ok(value
-                        .filter(|value| !value.is_null())
-                        .map(|value| output_value(value, ctx.path_node.as_ref(), ctx.data_opt())))
+                    let Some(value) = value.filter(|value| !value.is_null()) else {
+                        return Ok(None);
+                    };
+                    if as_json {
+                        return Ok(Some(FieldValue::value(Value::from_json(value.clone())?)));
+                    }
+                    Ok(Some(output_value(
+                        value,
+                        ctx.path_node.as_ref(),
+                        ctx.data_opt(),
+                    )))
                 }
             })
         }));
     }
     object
+}
+
+fn matches_json(ty: &Scalar) -> bool {
+    match ty {
+        Scalar::Nullable(inner) | Scalar::Optional(inner) | Scalar::List(inner) => {
+            matches_json(inner)
+        }
+        Scalar::Json => true,
+        _ => false,
+    }
 }
 
 fn output_value<'a>(

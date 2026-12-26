@@ -2,7 +2,8 @@
 name = "svod-plugin-graphql"
 version = "0.1.0"
 edition = "2024"
-description = "Динамическая схема GraphQL поверх реестра запросов СВОД."
+description = "Dynamic GraphQL schema over the SVOD query registry."
+license = "Apache-2.0"
 repository = "https://github.com/svod-platform/svod-plugin-graphql"
 
 [lints.clippy]
@@ -13,17 +14,21 @@ expect_used = "deny"
 anyhow = "1"
 async-graphql = { version = "7.2", default-features = false, features = ["dynamic-schema"] }
 async-trait = "0.1"
-axum = "0.8"
+axum = "0.8.9"
+diesel = { version = "2.4.1", default-features = false, features = ["postgres_backend"] }
+diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
+sha2 = "0.10"
+svod-relational = { version = "0.1", path = "relational" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 svod-kernel = { version = "0.4", path = "../svod-kernel" }
 svod-plugin-host = { version = "0.1", path = "../svod-plugin-host" }
 svod-plugin-rbac = { version = "0.1", path = "../svod-plugin-rbac" }
-tokio = { version = "1", features = ["rt", "sync"] }
+tokio = { version = "1.55.0", features = ["rt", "sync"] }
 tracing = "0.1"
 utoipa = { version = "6", features = ["axum_extras","uuid"] }
+uuid = "1"
 
 [dev-dependencies]
-diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }

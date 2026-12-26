@@ -41,7 +41,7 @@ async fn empty_composition_has_a_lossless_revision_and_no_connections()
         response.data.into_json()?,
         json!({
             "revision": "18446744073709551615",
-            "__schema": {"queryType": {"fields": [{"name": "revision"}]}}
+            "__schema": {"queryType": {"fields": [{"name":"revision"}, {"name":"report"}, {"name":"explainReport"}]}}
         })
     );
     let response = schema
@@ -302,6 +302,7 @@ async fn static_source_visibility_and_execution_follow_all_scoped_grants() -> Te
     use svod_kernel::storage::Storage;
 
     let mut platform = scoped_platform(&std::env::var("SVOD_TEST_DATABASE_URL")?).await?;
+    GraphqlPlugin.provide_ports(&mut platform).await?;
     let (_, mut source) = local_source(vec![json!({"id":7,"ns":"rc1"})]).await?;
     let local = Arc::get_mut(&mut source).ok_or("example source still shared")?;
     local.contracts[1].required_permissions = vec!["local.read".into(), "local.details".into()];
@@ -347,15 +348,18 @@ async fn static_source_visibility_and_execution_follow_all_scoped_grants() -> Te
         }
     };
     let initial = inspect(state.clone(), user.clone()).await?;
-    assert_eq!(initial["root"]["fields"], json!([{"name":"revision"}]));
+    assert_eq!(
+        initial["root"]["fields"],
+        json!([{"name":"revision"},{"name":"report"},{"name":"explainReport"}])
+    );
     assert!(initial["connections"].is_null());
 
     pool.get()
         .await?
         .batch_execute(
-            "INSERT INTO asoc_rbac_roles VALUES ('reader');
-             INSERT INTO asoc_rbac_user_roles VALUES ('member','reader');
-             INSERT INTO asoc_rbac_permissions VALUES
+            "INSERT INTO svod_rbac_roles VALUES ('reader');
+             INSERT INTO svod_rbac_user_roles VALUES ('member','reader');
+             INSERT INTO svod_rbac_permissions VALUES
                 ('reader','queries.execute','local'), ('reader','queries.execute','other'),
                 ('reader','local.read','local'), ('reader','local.details','other')",
         )
@@ -383,7 +387,7 @@ async fn static_source_visibility_and_execution_follow_all_scoped_grants() -> Te
     pool.get()
         .await?
         .batch_execute(
-            "INSERT INTO asoc_rbac_permissions VALUES ('reader','local.details','local')",
+            "INSERT INTO svod_rbac_permissions VALUES ('reader','local.details','local')",
         )
         .await?;
     let granted = inspect(state.clone(), user.clone()).await?;
@@ -397,14 +401,7 @@ async fn static_source_visibility_and_execution_follow_all_scoped_grants() -> Te
         } }
     } } }"#;
     let schema = schema_for(&state, &user, &snapshot).await?;
-    let request = || {
-        Request::new(operation).data(Caller {
-            state: state.clone(),
-            user: user.clone(),
-            calls: AtomicUsize::new(0),
-            loads: batch::Loads::default(),
-        })
-    };
+    let request = || Request::new(operation).data(Caller::new(state.clone(), user.clone()));
     let response = schema.execute(request()).await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
     let data = response.data.into_json()?;
@@ -423,7 +420,7 @@ async fn static_source_visibility_and_execution_follow_all_scoped_grants() -> Te
     pool.get()
         .await?
         .batch_execute(
-            "DELETE FROM asoc_rbac_permissions
+            "DELETE FROM svod_rbac_permissions
              WHERE role_name = 'reader' AND action = 'local.details' AND scope = 'local'",
         )
         .await?;
@@ -596,6 +593,29 @@ async fn nested_join_reuses_a_key_loaded_in_an_earlier_wave() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn workflow_preflight_validates_the_live_schema_without_dispatching() -> TestResult {
+    let (state, source) = local_source(vec![json!({"id":7,"ns":"rc1"})]).await?;
+    let user = local_user("operator", "admin");
+    let schema = schema_for(&state, &user, &Snapshot::default()).await?;
+    let prepare = |query: &str| {
+        Request::new(query)
+            .data(Caller::new(state.clone(), user.clone()))
+            .data(execution::Preflight)
+    };
+    let response = schema.execute(prepare(
+        r#"query Row($id:Int!) { connections { local { lookup { by_key(id:$id, namespace:"rc1") { label } } } } }"#
+    )).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(response.data, Value::Boolean(true));
+    let invalid = schema
+        .execute(prepare("{ connections { local { missing { version } } } }"))
+        .await;
+    assert!(!invalid.errors.is_empty());
+    assert!(source.batches.lock().map_err(|_| "poisoned")?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn operation_budget_applies_to_the_whole_fanout() {
     let calls = AtomicUsize::new(0);
@@ -685,6 +705,7 @@ fn echo_schema(query: &Query) -> Result<Schema, SchemaError> {
         field = field.argument(input);
     }
     let mut schema = Schema::build("Query", None, None)
+        .register(async_graphql::dynamic::Scalar::new("JSON"))
         .extension(dto::NullableListItems)
         .register(Object::new("Query").field(namespace("info", "Info")))
         .register(Object::new("Info").field(field))
@@ -693,6 +714,27 @@ fn echo_schema(query: &Query) -> Result<Schema, SchemaError> {
         schema = schema.register(ty);
     }
     schema.finish()
+}
+
+#[tokio::test]
+async fn json_scalar_preserves_unstructured_attributes() -> TestResult {
+    let query = serde_json::from_value(json!({
+        "name":"data","variant":"read","version":1,"inputs":{"attrs":"json"},"fields":{"attrs":"json"}
+    }))?;
+    let schema = echo_schema(&query)?;
+    let attrs = json!({"a":null,"b":[],"c":[{"x":true}]});
+    let result = schema
+        .execute(
+            Request::new("query($data: JSON!) { info { current(attrs:$data) { attrs } } }")
+                .variables(Variables::from_json(json!({"data":attrs}))),
+        )
+        .await;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        result.data.into_json()?["info"]["current"][0]["attrs"],
+        attrs
+    );
+    Ok(())
 }
 
 #[tokio::test]
