@@ -45,17 +45,27 @@ impl GraphqlRequest {
 
 pub(super) async fn authorize_history(
     caller: &Caller,
-    conn: &Connection,
+    conn: &Arc<Connection>,
     query: &Query,
-) -> ApiResult<()> {
+) -> ApiResult<Arc<Snapshot>> {
     if conn.personal() || !conn.allows_history(query) {
         return Err(AppError::NotFound);
     }
     let state = &caller.state;
     let user = &caller.user;
+    let snapshot = state.require::<Registry>().snapshot();
+    let active = snapshot
+        .connections
+        .get(&conn.id)
+        .ok_or(AppError::NotFound)?;
+    if !Arc::ptr_eq(active, conn) {
+        return Err(AppError::Conflict("connection registry changed".into()));
+    }
     conn.authorize_query(state, user, query).await?;
     svod_plugin_rbac::authorize(state, user, "history.read", &conn.id).await?;
-    conn.authorize_history_dependencies(state, user).await
+    conn.authorize_history_dependencies(state, user, &snapshot)
+        .await?;
+    Ok(snapshot)
 }
 
 pub(super) async fn historical(
@@ -72,12 +82,23 @@ pub(super) async fn historical(
     if conn.personal() || !conn.allows_history(query) || sample < 0 {
         return Ok(None);
     }
-    authorize_history(caller, conn, query).await?;
+    let snapshot = authorize_history(caller, conn, query).await?;
     query.validate_args(args)?;
     let Some(history) = caller.state.get::<dyn QueryHistory>() else {
         return Ok(None);
     };
-    let Some(record) = history.read_sample(conn, query, args, sample).await? else {
+    let Some(record) = history
+        .read_sample(
+            &caller.state,
+            &caller.user,
+            &snapshot,
+            conn,
+            query,
+            args,
+            sample,
+        )
+        .await?
+    else {
         return Ok(None);
     };
     query.validate_rows(&record.rows)?;
@@ -94,6 +115,9 @@ pub(super) async fn historical(
     };
     if stale {
         authorize_history(caller, conn, query).await?;
+    }
+    if !Arc::ptr_eq(&snapshot, &caller.state.require::<Registry>().snapshot()) {
+        return Err(AppError::Conflict("connection registry changed".into()));
     }
     Ok(Some((record.rows, stale)))
 }

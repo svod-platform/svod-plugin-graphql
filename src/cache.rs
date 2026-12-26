@@ -125,11 +125,11 @@ mod tests {
     #[test]
     fn a_full_memo_evicts_without_rebuilding_the_hot_entry() -> Result<(), ()> {
         let memo = Memo::<_, _, 2>::default();
-        memo.get_or_build(1, 24, || Ok(10))?;
-        memo.get_or_build(2, 0, || Ok(20))?;
+        memo.get_or_build::<()>(1, 24, || Ok(10))?;
+        memo.get_or_build::<()>(2, 0, || Ok(20))?;
         assert_eq!(memo.get_or_build(2, 0, || Err(())), Ok(20));
-        memo.get_or_build(3, 0, || Ok(30))?;
-        assert_eq!(memo.get_or_build(1, 0, || Ok(11))?, 11);
+        memo.get_or_build::<()>(3, 0, || Ok(30))?;
+        assert_eq!(memo.get_or_build::<()>(1, 0, || Ok(11))?, 11);
         Ok(())
     }
 }
