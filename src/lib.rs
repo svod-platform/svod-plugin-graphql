@@ -1,11 +1,17 @@
 mod batch;
+mod cache;
 mod dto;
+mod execution;
+mod report;
+mod saved;
+
+use execution::{historical, run};
 
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -19,7 +25,7 @@ use async_graphql::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
-    http::header,
+    http::{HeaderMap, header},
     response::IntoResponse,
     routing::post,
 };
@@ -33,7 +39,7 @@ use svod_kernel::{
     plugin::{Plugin, PluginDep, PluginManifest, StaticPermissions},
     session::CurrentUser,
 };
-use svod_plugin_host::{Connection, Query, Registry, Relation, Scalar, Snapshot};
+use svod_plugin_host::{Connection, GraphqlExecutor, Query, Registry, Relation, Scalar, Snapshot};
 use svod_plugin_rbac::{PermissionSet, authorize_all};
 use utoipa::{OpenApi, ToSchema};
 
@@ -41,12 +47,13 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 16;
 const MAX_COMPLEXITY: usize = 512;
 const MAX_CALLS: usize = 64;
+const MAX_COST: usize = 100_000;
 const QUERY_ACTION: &str = "queries.execute";
 
 pub struct GraphqlPlugin;
-/// Необязательный статический источник для GraphQL. Один вызов `load` получает
-/// до `Connection::MAX_BATCH_SIZE` ключей одного варианта. Верните один результат
-/// на ключ в том же порядке. Учтите ограничения записей для переданного пользователя.
+/// Optional static source for GraphQL. A single `load` call receives up to
+/// `Connection::MAX_BATCH_SIZE` keys of one variant. Return one result per key in the same order.
+/// Account for record access restrictions for the given user.
 #[async_trait::async_trait]
 pub trait StaticQuerySource: Send + Sync {
     fn id(&self) -> &str;
@@ -66,18 +73,18 @@ svod_kernel::port!(GraphqlSourcesPlugin, "GraphqlStaticQuerySources");
 
 impl GraphqlSourcesPlugin {
     pub fn new(sources: Vec<Arc<dyn StaticQuerySource>>) -> anyhow::Result<Self> {
-        anyhow::ensure!(!sources.is_empty(), "Нет источников GraphQL");
+        anyhow::ensure!(!sources.is_empty(), "No GraphQL sources");
         let mut ids = HashSet::new();
         for source in &sources {
             anyhow::ensure!(
                 ids.insert(source.id()),
-                "Источник GraphQL {} указан повторно",
+                "GraphQL source {} is listed more than once",
                 source.id()
             );
             Query::validate_catalog(source.id(), source.queries())?;
             anyhow::ensure!(
                 !source.queries().is_empty() && !source.queries().iter().any(|q| q.publish),
-                "Источник GraphQL {} должен объявлять запросы без публикации истории",
+                "GraphQL source {} must declare queries without publishing history",
                 source.id()
             );
         }
@@ -90,7 +97,7 @@ impl Plugin for GraphqlSourcesPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: "graphql-sources",
-            name: "Дополнительные источники GraphQL",
+            name: "Additional GraphQL sources",
             version: env!("CARGO_PKG_VERSION"),
             kernel: "0.4",
             deps: &[PluginDep {
@@ -128,6 +135,7 @@ impl Plugin for GraphqlSourcesPlugin {
     }
 }
 
+#[async_trait::async_trait]
 impl Plugin for GraphqlPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
@@ -147,34 +155,92 @@ impl Plugin for GraphqlPlugin {
             ],
             default_enabled: true,
             requires: &[Registry::NAME],
-            provides: &[],
+            provides: &[<dyn GraphqlExecutor>::NAME, cache::Caches::NAME],
             features: &["graphql"],
         }
     }
 
+    async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
+        platform.provide::<dyn GraphqlExecutor>(Arc::new(GraphqlPlugin));
+        platform.provide(Arc::new(cache::Caches::default()));
+        Ok(())
+    }
+
+    fn migrations(&self) -> &'static [svod_kernel::migrations::Migration] {
+        saved::MIGRATIONS
+    }
+
+    fn wire(&self, state: &AppState) {
+        report::jobs::wire(state);
+    }
+
     fn routes(&self) -> Router<AppState> {
-        Router::new().route(
-            "/graphql",
-            post(execute).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
-        )
+        saved::routes()
+            .merge(report::jobs::routes())
+            .route("/graphql", post(execute))
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
     }
 
     fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
-        Some(Api::openapi())
+        let mut api = Api::openapi();
+        api.merge(saved::Api::openapi());
+        api.merge(report::jobs::Api::openapi());
+        Some(api)
     }
 }
 
 #[derive(OpenApi)]
-#[openapi(paths(execute), components(schemas(GraphqlRequest)))]
+#[openapi(paths(execute), components(schemas(GraphqlRequest, GraphqlResponse)))]
 struct Api;
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Deserialize, serde::Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct GraphqlRequest {
     query: String,
     operation_name: Option<String>,
     #[schema(value_type = Option<BTreeMap<String, serde_json::Value>>)]
     variables: Option<Variables>,
+    #[schema(minimum = 0, maximum = 300)]
+    cache_seconds: Option<u32>,
+}
+
+// Schema for the envelope serialized by async_graphql::Response.
+#[allow(dead_code)]
+#[derive(ToSchema)]
+struct GraphqlResponse {
+    #[schema(required = true)]
+    data: Option<BTreeMap<String, serde_json::Value>>,
+    #[schema(nullable = false)]
+    errors: Option<Vec<GraphqlError>>,
+    #[schema(nullable = false)]
+    extensions: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+#[allow(dead_code)]
+#[derive(ToSchema)]
+struct GraphqlError {
+    message: String,
+    #[schema(nullable = false)]
+    locations: Option<Vec<GraphqlLocation>>,
+    #[schema(nullable = false)]
+    path: Option<Vec<GraphqlPathSegment>>,
+    #[schema(nullable = false)]
+    extensions: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+#[allow(dead_code)]
+#[derive(ToSchema)]
+struct GraphqlLocation {
+    line: usize,
+    column: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, ToSchema)]
+#[serde(untagged)]
+enum GraphqlPathSegment {
+    Field(String),
+    Index(usize),
 }
 
 struct Caller {
@@ -182,6 +248,39 @@ struct Caller {
     user: AuthUser,
     calls: AtomicUsize,
     loads: batch::Loads,
+    cost: AtomicUsize,
+    validate_only: bool,
+    cacheable: Arc<AtomicBool>,
+    incomplete: Arc<AtomicBool>,
+    dataset_heads: Option<Arc<std::sync::Mutex<BTreeMap<String, uuid::Uuid>>>>,
+}
+
+impl Caller {
+    fn new(state: AppState, user: AuthUser) -> Self {
+        Self {
+            state,
+            user,
+            calls: AtomicUsize::new(0),
+            loads: batch::Loads::default(),
+            cost: AtomicUsize::new(MAX_COST),
+            validate_only: false,
+            cacheable: Arc::new(AtomicBool::new(true)),
+            incomplete: Arc::new(AtomicBool::new(false)),
+            dataset_heads: None,
+        }
+    }
+
+    fn charge(&self, cost: usize) -> async_graphql::Result<()> {
+        self.cost
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(cost)
+            })
+            .map(|_| svod_kernel::telemetry::count("graphql.cost", "compute", cost as u64))
+            .map_err(|_| {
+                Error::new("Operation exceeds the query cost limit")
+                    .extend_with(|_, ext| ext.set("code", "COST_LIMIT"))
+            })
+    }
 }
 
 fn reserve_call(calls: &AtomicUsize) -> async_graphql::Result<()> {
@@ -194,28 +293,26 @@ fn reserve_call(calls: &AtomicUsize) -> async_graphql::Result<()> {
 
 #[utoipa::path(post, path = "/api/v1/graphql", tag = "GraphQL",
     request_body = GraphqlRequest,
+    params(("Cache-Control" = Option<String>, Header, description = "Explicit stale results: max-stale=seconds (1–300), for cacheable complete data")),
     responses(
-        (status = 200, description = "GraphQL data and/or errors. Use introspection to discover permitted queries.", body = serde_json::Value),
-        (status = 400, description = "Malformed JSON"),
+        (status = 200, description = "GraphQL data and/or errors. Use introspection to discover permitted queries.",
+            body = GraphqlResponse, headers(("Cache-Control" = String))),
+        (status = 400, description = "Malformed JSON", body = String, content_type = "text/plain"),
         (status = 401, description = "Sign-in required"),
-        (status = 413, description = "Request body exceeds 64 KiB"),
-        (status = 415, description = "Expected a JSON request"),
-        (status = 422, description = "Invalid GraphQL request envelope"),
+        (status = 409, description = "Registry changed during cache lookup", body = svod_kernel::error::ErrorBody),
+        (status = 413, description = "Request body exceeds 64 KiB", body = String, content_type = "text/plain"),
+        (status = 415, description = "Expected a JSON request", body = String, content_type = "text/plain"),
+        (status = 422, description = "Invalid GraphQL request envelope", body = String, content_type = "text/plain"),
         (status = 500, description = "Cannot build the GraphQL schema")
     )
 )]
 async fn execute(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
     Json(body): Json<GraphqlRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    if user.is_guest() || user.uid().is_empty() {
-        return Err(AppError::Unauthorized);
-    }
-    let snapshot = state.require::<Registry>().snapshot();
-    let mut request = Request::new(body.query).variables(body.variables.unwrap_or_default());
-    request.operation_name = body.operation_name;
-    let response = execute_operation(state, user, &snapshot, request).await?;
+    let response = run(state, user, body, execution::max_stale(&headers)).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)))
 }
 
@@ -226,17 +323,43 @@ async fn execute_operation(
     request: Request,
 ) -> ApiResult<async_graphql::Response> {
     let schema = schema_for(&state, &user, snapshot).await?;
-    Ok(schema
-        .execute(request.data(Caller {
-            state,
-            user,
-            calls: AtomicUsize::new(0),
-            loads: batch::Loads::default(),
-        }))
-        .await)
+    Ok(schema.execute(request.data(Caller::new(state, user))).await)
 }
 
 async fn schema_for(state: &AppState, user: &AuthUser, snapshot: &Snapshot) -> ApiResult<Schema> {
+    let visible = visible_targets(state, user, snapshot).await?;
+    let result = if let Some(cache) = state.get::<cache::Caches>() {
+        let key = (
+            snapshot.revision,
+            visible
+                .iter()
+                .map(|(target, variants)| {
+                    (
+                        target.id().to_owned(),
+                        variants.clone(),
+                        target.live_identity(),
+                    )
+                })
+                .collect(),
+        );
+        let salt = cache.ttl_salt(&key);
+        cache
+            .schemas
+            .get_or_build(key, salt, || compose(snapshot.revision, visible))
+    } else {
+        compose(snapshot.revision, visible)
+    };
+    result.map_err(|error| {
+        tracing::error!(%error, "Cannot build GraphQL schema");
+        AppError::Internal("Cannot build GraphQL schema".into())
+    })
+}
+
+async fn visible_targets(
+    state: &AppState,
+    user: &AuthUser,
+    snapshot: &Snapshot,
+) -> ApiResult<Vec<(Target, Vec<usize>)>> {
     let sources = state.get::<GraphqlSourcesPlugin>();
     let mut visible = Vec::new();
     if sources.is_some() || snapshot.connections.values().any(|c| !c.queries.is_empty()) {
@@ -268,10 +391,7 @@ async fn schema_for(state: &AppState, user: &AuthUser, snapshot: &Snapshot) -> A
             (!variants.is_empty()).then_some((target, variants))
         }));
     }
-    compose(snapshot.revision, visible).map_err(|error| {
-        tracing::error!(%error, "Cannot build GraphQL schema");
-        AppError::Internal("Cannot build GraphQL schema".into())
-    })
+    Ok(visible)
 }
 
 #[derive(Clone)]
@@ -280,7 +400,39 @@ enum Target {
     Static(Arc<dyn StaticQuerySource>),
 }
 
+#[derive(Clone)]
+enum SchemaTarget {
+    Dynamic(Weak<Connection>),
+    Static(Arc<dyn StaticQuerySource>),
+}
+
+impl SchemaTarget {
+    fn resolve(&self) -> async_graphql::Result<Target> {
+        match self {
+            Self::Dynamic(connection) => connection
+                .upgrade()
+                .map(Target::Dynamic)
+                .ok_or_else(|| call_error(AppError::NotFound)),
+            Self::Static(source) => Ok(Target::Static(source.clone())),
+        }
+    }
+}
+
 impl Target {
+    fn schema_ref(&self) -> SchemaTarget {
+        match self {
+            Self::Dynamic(connection) => SchemaTarget::Dynamic(Arc::downgrade(connection)),
+            Self::Static(source) => SchemaTarget::Static(source.clone()),
+        }
+    }
+
+    // A recovered process can have the same persisted revision and a different connection.
+    fn live_identity(&self) -> usize {
+        match self {
+            Self::Dynamic(connection) => Arc::as_ptr(connection) as usize,
+            Self::Static(_) => 0,
+        }
+    }
     fn id(&self) -> &str {
         match self {
             Self::Dynamic(connection) => &connection.id,
@@ -301,6 +453,7 @@ impl Target {
         query: &Query,
         args: JsonValue,
     ) -> ApiResult<Vec<JsonValue>> {
+        self.note_cache_scope(caller);
         match self {
             Self::Dynamic(connection) => {
                 connection
@@ -312,6 +465,16 @@ impl Target {
                 let mut results = self.call_batch(caller, query, &[args]).await?;
                 results.pop().ok_or_else(batch::invalid_reply)?
             }
+        }
+    }
+
+    fn result_cache_safe(&self) -> bool {
+        matches!(self, Self::Dynamic(connection) if connection.graph_result_cache_safe())
+    }
+
+    fn note_cache_scope(&self, caller: &Caller) {
+        if !self.result_cache_safe() {
+            caller.cacheable.store(false, Ordering::Relaxed);
         }
     }
 
@@ -328,6 +491,7 @@ impl Target {
         query: &Query,
         args: &[JsonValue],
     ) -> ApiResult<Vec<ApiResult<Vec<JsonValue>>>> {
+        self.note_cache_scope(caller);
         match self {
             Self::Dynamic(connection) if !connection.supports_query_batch() => {
                 let [arg] = args else {
@@ -372,16 +536,25 @@ impl Target {
 
 fn compose(revision: u64, visible: Vec<(Target, Vec<usize>)>) -> Result<Schema, SchemaError> {
     let mut schema = Schema::build("Query", None, None)
+        .register(async_graphql::dynamic::Scalar::new("JSON"))
         .limit_depth(MAX_DEPTH)
         .limit_complexity(MAX_COMPLEXITY)
-        .extension(dto::NullableListItems);
-    let revision = Value::String(revision.to_string());
+        .extension(dto::NullableListItems)
+        .extension(execution::Preflight);
+    let revision_value = Value::String(revision.to_string());
     let mut root = Object::new("Query").field(
         Field::new("revision", TypeRef::named_nn(TypeRef::STRING), move |_| {
-            FieldFuture::from_value(Some(revision.clone()))
+            FieldFuture::from_value(Some(revision_value.clone()))
         })
         .description("Registry snapshot revision as a decimal string."),
     );
+    let report_targets: Arc<[(SchemaTarget, Vec<usize>)]> = visible
+        .iter()
+        .map(|(target, allowed)| (target.schema_ref(), allowed.clone()))
+        .collect();
+    root = root
+        .field(report::field(report_targets.clone(), revision, false))
+        .field(report::field(report_targets, revision, true));
     if !visible.is_empty() {
         let has_links = visible.iter().any(|(target, variants)| {
             variants
@@ -561,11 +734,12 @@ fn variant(
     invocation: Invocation,
 ) -> Field {
     let version = connection.queries()[key.1].version;
-    let target = connection.clone();
+    let target = connection.schema_ref();
     Field::new(name, TypeRef::named_nn_list(row_type), move |ctx| {
         let target = target.clone();
         let invocation = invocation.clone();
         FieldFuture::new(async move {
+            let target = target.resolve()?;
             let query = &target.queries()[key.1];
             let caller = ctx.data::<Caller>()?;
             let args = match &invocation {
@@ -573,6 +747,10 @@ fn variant(
                 Invocation::Join => linked_arguments(&ctx, query),
                 Invocation::Relation(relation) => relation_arguments(&ctx, relation),
             };
+            if caller.validate_only {
+                args?;
+                return Ok(Some(Row::list(Arc::new(Vec::new()))));
+            }
             let result = match args.and_then(|args| {
                 reserve_call(&caller.calls)?;
                 Ok(args)
@@ -586,7 +764,20 @@ fn variant(
                 Err(error) => Err(error),
             };
             match result {
-                Ok(rows) => Ok(Some(Row::list(rows))),
+                Ok(rows) => {
+                    let width = ctx.item.node.selection_set.node.items.len().max(1);
+                    caller.charge(rows.len().saturating_mul(width))?;
+                    if query.inputs.contains_key("cursor")
+                        && query.fields.contains_key("items")
+                        && query.fields.contains_key("next")
+                        && rows
+                            .iter()
+                            .any(|row| row.get("next").is_some_and(|next| !next.is_null()))
+                    {
+                        caller.incomplete.store(true, Ordering::Relaxed);
+                    }
+                    Ok(Some(Row::list(rows)))
+                }
                 Err(error) => {
                     // A failed variant is null without discarding successful siblings.
                     let error = error.into_server_error(ctx.ctx.item.pos);
@@ -641,6 +832,13 @@ fn bad_join_key(input: &str) -> Error {
 }
 
 fn call_error(error: AppError) -> Error {
+    if let AppError::RateLimited(delay) | AppError::UpstreamRateLimited(delay) = error {
+        return Error::new("Integration rate limited").extend_with(|_, ext| {
+            ext.set("code", "RATE_LIMITED");
+            ext.set("state", "error");
+            ext.set("retryAfter", delay);
+        });
+    }
     let (message, code) = match error {
         AppError::Unauthorized => ("Sign-in required", "UNAUTHENTICATED"),
         AppError::Forbidden => ("Query permission denied", "FORBIDDEN"),
@@ -649,9 +847,20 @@ fn call_error(error: AppError) -> Error {
         }
         AppError::BadGateway(_) => ("Integration query failed", "UPSTREAM_ERROR"),
         AppError::NotConfigured(_) => ("Integration unavailable", "UNAVAILABLE"),
+        AppError::NotFound => ("Data not loaded", "NOT_LOADED"),
         _ => ("Query failed", "INTERNAL_SERVER_ERROR"),
     };
-    Error::new(message).extend_with(|_, extensions| extensions.set("code", code))
+    Error::new(message).extend_with(|_, extensions| {
+        extensions.set("code", code);
+        extensions.set(
+            "state",
+            match code {
+                "FORBIDDEN" | "UNAUTHENTICATED" => "forbidden",
+                "NOT_LOADED" => "not_loaded",
+                _ => "error",
+            },
+        );
+    })
 }
 
 #[cfg(test)]
